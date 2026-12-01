@@ -9,6 +9,27 @@
   "background_color": "#EEF0E7",
   "theme_color": "#EEF0E7",
   "lang": "fr",
+  "share_target": {
+    "action": "./share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        {
+          "name": "planning",
+          "accept": [
+            ".xls",
+            ".xlsx",
+            ".csv",
+            "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "text/csv",
+            "application/octet-stream"
+          ]
+        }
+      ]
+    }
+  },
   "icons": [
     {
       "src": "icons/icon-192.png",
