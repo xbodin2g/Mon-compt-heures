@@ -1,16 +1,30 @@
 /* =====================================================================
 Mon compt'heures — logique de l'application
+Stockage local (localStorage) :
+  ch_settings       -> { theme, inputMode, hourFormat, weeklyGoal }
+  ch_data           -> { "YYYY-MM": { "1": {h, c, start, end, pause}, ... } }
+  ch_shifts         -> table de correspondance des postes Excel
+  ch_shifts_ignored -> codes ignorés définitivement
+  ch_employee       -> salarié mémorisé sur cet appareil
+
+Règles métier :
+  - pause déjeuner automatique de 45 min si début < 11:00 ET fin > 14:00
+  - codes poste commençant par « 9 » = repos (aucune heure, aucune question)
+  - un import Excel remplace INTÉGRALEMENT le mois ciblé
+  - un import CSV fusionne (jours présents remplacés, autres conservés)
 ===================================================================== */
 
 const JOURS = ['Dim','Lun','Mar','Mer','Jeu','Ven','Sam'];
-const MOIS = ['Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Août','Septembre','Octobre','Novembre','Décembre'];
+const MOIS  = ['Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Août','Septembre','Octobre','Novembre','Décembre'];
 
-const $ = (sel, el=document) => el.querySelector(sel);
+const $  = (sel, el=document) => el.querySelector(sel);
 const $$ = (sel, el=document) => [...el.querySelectorAll(sel)];
 
-function listen(sel, type, fn){
+/* Liaison d'événement tolérante : n'échoue jamais si l'élément est absent. */
+function on(sel, evt, fn, opts){
   const el = $(sel);
-  if(el) el.addEventListener(type, fn);
+  if(el) el.addEventListener(evt, fn, opts);
+  return el;
 }
 
 const DEFAULT_SETTINGS = {
@@ -20,6 +34,9 @@ const DEFAULT_SETTINGS = {
   weeklyGoal: null
 };
 
+const PAUSE_DEJEUNER_MIN = 45;
+const SHARED_CACHE = 'compt-heures-shared-v1';
+
 const today = new Date();
 
 let state = {
@@ -28,14 +45,16 @@ let state = {
 };
 
 let settings = loadSettings();
-let data = loadData();
+let data     = loadData();
 
-let shifts = loadShifts();
-let ignoredCodes = loadIgnoredCodes();
+let shifts            = loadShifts();
+let ignoredCodes      = loadIgnoredCodes();
 let preferredEmployee = loadPreferredEmployee();
 
-let pendingImport = null;
+let pendingImport  = null;
 let excelCandidate = null;
+
+/* ---------------------------- réglages ---------------------------- */
 
 function loadSettings(){
   try{
@@ -43,7 +62,9 @@ function loadSettings(){
     if(raw){
       const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
       if(parsed.theme === 'light') parsed.theme = 'carnet-clair';
-      if(parsed.theme === 'dark') parsed.theme = 'carnet-sombre';
+      if(parsed.theme === 'dark')  parsed.theme = 'carnet-sombre';
+      const g = parseFloat(String(parsed.weeklyGoal ?? '').replace(',', '.'));
+      parsed.weeklyGoal = isNaN(g) || g <= 0 ? null : g;
       return parsed;
     }
   }catch(e){}
@@ -70,10 +91,19 @@ function monthKey(y,m){
   return `${y}-${String(m+1).padStart(2,'0')}`;
 }
 
+/* ------------------ table de correspondance des postes ------------------ */
+
 function loadShifts(){
   try{
     const raw = localStorage.getItem('ch_shifts');
-    if(raw) return JSON.parse(raw);
+    if(raw){
+      const parsed = JSON.parse(raw);
+      const out = {};
+      for(const [k,v] of Object.entries(parsed)){
+        out[normalizeCode(k)] = { start: v?.start || '', end: v?.end || '' };
+      }
+      return out;
+    }
   }catch(e){}
 
   return {
@@ -105,7 +135,7 @@ function saveShifts(){
 function loadIgnoredCodes(){
   try{
     const raw = localStorage.getItem('ch_shifts_ignored');
-    if(raw) return new Set(JSON.parse(raw));
+    if(raw) return new Set(JSON.parse(raw).map(normalizeCode));
   }catch(e){}
   return new Set();
 }
@@ -124,7 +154,7 @@ function loadPreferredEmployee(){
 
 function savePreferredEmployee(name){
   if(name) localStorage.setItem('ch_employee', name);
-  else localStorage.removeItem('ch_employee');
+  else     localStorage.removeItem('ch_employee');
   preferredEmployee = name;
 }
 
@@ -138,8 +168,12 @@ function isRestCode(code){
 
 function shiftHasHours(code){
   const s = shifts[code];
-  return !!(s && s.start && s.end && /^\d{1,2}:\d{2}$/.test(s.start) && /^\d{1,2}:\d{2}$/.test(s.end));
+  return !!(s && s.start && s.end &&
+            /^\d{1,2}:\d{2}$/.test(s.start) &&
+            /^\d{1,2}:\d{2}$/.test(s.end));
 }
+
+/* ------------------------------ thème ------------------------------ */
 
 function resolveThemeName(){
   if(settings.theme === 'auto'){
@@ -163,17 +197,17 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
   if(settings.theme === 'auto') applyTheme();
 });
 
+/* --------------------------- formatage heures --------------------------- */
+
 function parseHoursInput(str){
   if(str == null) return null;
-
   str = String(str).trim();
   if(str === '') return null;
-
   str = str.replace(',', '.');
 
-  let m = str.match(/^(\d{1,2})\s*[h:]\s*(\d{1,2})?\s*$/i);
+  const m = str.match(/^(\d{1,2})\s*[h:]\s*(\d{1,2})?\s*$/i);
   if(m){
-    const h = parseInt(m[1],10) || 0;
+    const h  = parseInt(m[1],10) || 0;
     const mi = m[2] ? parseInt(m[2],10) : 0;
     return h + mi/60;
   }
@@ -196,6 +230,8 @@ function formatHoursForInput(h){
 }
 
 function formatTotal(h){
+  if(h == null || isNaN(h)) h = 0;
+
   if(settings.hourFormat === 'hm'){
     const total = Math.round(h * 60);
     const hh = Math.floor(total/60);
@@ -203,8 +239,10 @@ function formatTotal(h){
     return `${hh}h${String(mm).padStart(2,'0')}`;
   }
 
-  return (Math.round(h*100)/100).toLocaleString('fr-FR', {
-    minimumFractionDigits: (h % 1 !== 0) ? 2 : 0
+  const rounded = Math.round(h*100)/100;
+  return rounded.toLocaleString('fr-FR', {
+    minimumFractionDigits: (rounded % 1 !== 0) ? 2 : 0,
+    maximumFractionDigits: 2
   });
 }
 
@@ -217,9 +255,7 @@ function renderMeterDigits(str){
 
 function decimalToHHMM(h){
   if(h == null || isNaN(h)) return '';
-
   const total = Math.max(0, Math.min(23*60+59, Math.round(h*60)));
-
   return `${String(Math.floor(total/60)).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;
 }
 
@@ -239,13 +275,15 @@ function clampHours(v){
   return Math.max(0, Math.min(24, v));
 }
 
+/* Pause déjeuner automatique : 45 minutes
+   uniquement si le début est avant 11:00 ET la fin après 14:00. */
 function autoPauseMinutes(startStr, endStr){
   const startMin = timeStrToMinutes(startStr);
-  const endMin = timeStrToMinutes(endStr);
+  const endMin   = timeStrToMinutes(endStr);
 
   if(startMin == null || endMin == null) return 0;
 
-  return (startMin < 11*60 && endMin > 14*60) ? 45 : 0;
+  return (startMin < 11*60 && endMin > 14*60) ? PAUSE_DEJEUNER_MIN : 0;
 }
 
 function entryPause(entry){
@@ -257,7 +295,7 @@ function entryPause(entry){
 
 function computeShiftHours(startStr, endStr, pauseMin){
   const startMin = timeStrToMinutes(startStr);
-  let endMin = timeStrToMinutes(endStr);
+  let   endMin   = timeStrToMinutes(endStr);
 
   if(startMin == null || endMin == null) return null;
 
@@ -269,26 +307,31 @@ function computeShiftHours(startStr, endStr, pauseMin){
   return clampHours(total/60);
 }
 
+/* ------------------------------ rendu ------------------------------ */
+
 function daysInMonth(y,m){
   return new Date(y, m+1, 0).getDate();
 }
 
 function render(){
-  $('#month-select').value = state.month;
-  $('#year-input').value = state.year;
+  const monthSel = $('#month-select');
+  const yearInp  = $('#year-input');
+  if(monthSel) monthSel.value = state.month;
+  if(yearInp)  yearInp.value  = state.year;
 
-  const key = monthKey(state.year, state.month);
+  const key       = monthKey(state.year, state.month);
   const monthData = data[key] || {};
-  const nbJours = daysInMonth(state.year, state.month);
+  const nbJours   = daysInMonth(state.year, state.month);
 
   let total = 0;
   const list = $('#day-list');
+  if(!list) return;
   list.innerHTML = '';
 
   const isCurrentRealMonth = (state.year === today.getFullYear() && state.month === today.getMonth());
 
   for(let d=1; d<=nbJours; d++){
-    const dow = new Date(state.year, state.month, d).getDay();
+    const dow   = new Date(state.year, state.month, d).getDay();
     const entry = monthData[d] || {};
 
     if(typeof entry.h === 'number') total += entry.h;
@@ -297,7 +340,7 @@ function render(){
     row.className = 'day-row';
 
     if(dow === 0 || dow === 6) row.classList.add('is-weekend');
-    if(dow === 0) row.classList.add('is-sunday');
+    if(dow === 0)              row.classList.add('is-sunday');
     if(isCurrentRealMonth && d === today.getDate()) row.classList.add('is-today');
 
     row.innerHTML = `
@@ -311,8 +354,12 @@ function render(){
     list.appendChild(row);
   }
 
-  $('#meter-window').innerHTML = renderMeterDigits(formatTotal(total));
-  $('#period-label').textContent = `${MOIS[state.month]} ${state.year}`;
+  const meter = $('#meter-window');
+  if(meter) meter.innerHTML = renderMeterDigits(formatTotal(total));
+
+  const label = $('#period-label');
+  if(label) label.textContent = `${MOIS[state.month]} ${state.year}`;
+
   updateGoalLine(total, nbJours);
 }
 
@@ -356,38 +403,63 @@ function dayFieldsHtml(d, entry){
 function computeMonthTotal(key){
   const monthData = data[key] || {};
   let total = 0;
-
   Object.values(monthData).forEach(en => {
     if(typeof en.h === 'number') total += en.h;
   });
-
   return total;
 }
 
+/* ------------------- objectif hebdomadaire (affichage corrigé) ------------------- */
+
 function updateGoalLine(total, nbJours){
   const el = $('#goal-line');
+  if(!el) return;
+
   const goal = settings.weeklyGoal;
 
-  if(!goal || goal <= 0){
-    el.classList.remove('visible');
+  if(!goal || goal <= 0 || !nbJours){
+    el.classList.remove('visible', 'over');
     el.innerHTML = '';
     return;
   }
 
   const monthlyGoal = goal / 7 * nbJours;
-  const diff = total - monthlyGoal;
+  const diff        = total - monthlyGoal;
+  const ratio       = monthlyGoal > 0 ? total / monthlyGoal : 0;
+  const pct         = Math.max(0, Math.min(100, ratio * 100));
+  const pctTxt      = Math.round(ratio * 100);
 
-  let msg;
+  const goalTxt = formatTotal(monthlyGoal);
+  const weekTxt = formatTotal(goal);
 
-  if(Math.abs(diff) < 0.01){
-    msg = `Objectif atteint : <strong>${formatTotal(monthlyGoal)}</strong> ce mois (${formatTotal(goal)}/sem.)`;
+  let status, deltaTxt = '';
+
+  if(Math.abs(diff) < 0.005){
+    status = 'objectif atteint';
   } else if(diff < 0){
-    msg = `Objectif ≈ <strong>${formatTotal(monthlyGoal)}</strong> ce mois (${formatTotal(goal)}/sem.) · reste <strong class="delta">${formatTotal(Math.abs(diff))}</strong>`;
+    status   = 'reste';
+    deltaTxt = formatTotal(Math.abs(diff));
   } else {
-    msg = `Objectif ≈ <strong>${formatTotal(monthlyGoal)}</strong> ce mois (${formatTotal(goal)}/sem.) · dépassé de <strong class="delta">${formatTotal(diff)}</strong>`;
+    status   = 'dépassé de';
+    deltaTxt = formatTotal(diff);
   }
 
-  el.innerHTML = msg;
+  const fillColor = diff >= 0 ? 'var(--accent)' : 'var(--accent-2)';
+
+  const text = deltaTxt
+    ? `Objectif ≈ <strong>${goalTxt}</strong> ce mois (${weekTxt}/sem.) · ${status} <strong class="delta">${deltaTxt}</strong>`
+    : `Objectif ≈ <strong>${goalTxt}</strong> ce mois (${weekTxt}/sem.) · <strong class="delta">${status}</strong>`;
+
+  el.innerHTML = `
+    <span class="goal-text">${text}</span>
+    <span class="goal-meter" style="display:flex;align-items:center;gap:8px;margin-top:7px;">
+      <span style="flex:1;height:6px;border-radius:999px;background:var(--line);overflow:hidden;display:block;">
+        <span style="display:block;height:100%;width:${pct.toFixed(1)}%;background:${fillColor};border-radius:999px;transition:width .25s ease;"></span>
+      </span>
+      <span style="font-family:var(--font-mono);font-size:11.5px;font-weight:700;color:var(--ink-soft);min-width:44px;text-align:right;">${pctTxt} %</span>
+    </span>
+  `;
+
   el.classList.add('visible');
   el.classList.toggle('over', diff >= 0);
 }
@@ -403,6 +475,8 @@ function escapeAttr(s){
 function escapeHtml(s){
   return escapeAttr(s);
 }
+
+/* --------------------------- interactions --------------------------- */
 
 function setEntry(day, field, value){
   const key = monthKey(state.year, state.month);
@@ -435,7 +509,7 @@ function setEntry(day, field, value){
   }
 
   if(Object.keys(data[key][day]).length === 0) delete data[key][day];
-  if(Object.keys(data[key]).length === 0) delete data[key];
+  if(Object.keys(data[key]).length === 0)      delete data[key];
 
   saveData();
 }
@@ -448,19 +522,23 @@ function recomputeShift(entry){
 
 document.addEventListener('input', (e) => {
   const t = e.target;
+  if(!t || !t.matches) return;
 
   if(t.matches('.hours-input, .comment-input, .time-input, .pause-input')){
-    const day = t.dataset.day;
+    const day   = t.dataset.day;
     const field = t.dataset.field;
+    if(!day || !field) return;
 
     setEntry(day, field, t.value);
 
     if(field === 'h' || field === 'start' || field === 'end' || field === 'pause'){
-      const key = monthKey(state.year, state.month);
+      const key   = monthKey(state.year, state.month);
       const total = computeMonthTotal(key);
+      const nb    = daysInMonth(state.year, state.month);
 
-      $('#meter-window').innerHTML = renderMeterDigits(formatTotal(total));
-      updateGoalLine(total, daysInMonth(state.year, state.month));
+      const meter = $('#meter-window');
+      if(meter) meter.innerHTML = renderMeterDigits(formatTotal(total));
+      updateGoalLine(total, nb);
 
       if(field !== 'h'){
         const entry = (data[key] && data[key][day]) || {};
@@ -473,20 +551,21 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('blur', (e) => {
   const t = e.target;
+  if(!t || !t.matches) return;
 
   if(t.matches('.hours-input') && t.type === 'text'){
-    const key = monthKey(state.year, state.month);
+    const key   = monthKey(state.year, state.month);
     const entry = (data[key] && data[key][t.dataset.day]) || {};
     t.value = entry.h != null ? formatHoursForInput(entry.h) : '';
   }
 }, true);
 
-listen('#month-select', 'change', (e) => {
+on('#month-select', 'change', (e) => {
   state.month = parseInt(e.target.value,10);
   render();
 });
 
-listen('#year-input', 'change', (e) => {
+on('#year-input', 'change', (e) => {
   let y = parseInt(e.target.value,10);
   if(isNaN(y)) y = today.getFullYear();
   y = Math.max(1970, Math.min(2200, y));
@@ -494,44 +573,37 @@ listen('#year-input', 'change', (e) => {
   render();
 });
 
-listen('#prev-month', 'click', () => {
+on('#prev-month', 'click', () => {
   state.month--;
-  if(state.month < 0){
-    state.month = 11;
-    state.year--;
-  }
+  if(state.month < 0){ state.month = 11; state.year--; }
   render();
 });
 
-listen('#next-month', 'click', () => {
+on('#next-month', 'click', () => {
   state.month++;
-  if(state.month > 11){
-    state.month = 0;
-    state.year++;
-  }
+  if(state.month > 11){ state.month = 0; state.year++; }
   render();
 });
+
+/* ------------------------------ réglages ------------------------------ */
+
+const overlay = $('#settings-overlay');
 
 function openSheet(){
-  const overlay = $('#settings-overlay');
-  if(overlay){
-    overlay.classList.add('open');
-    syncSettingsUI();
-  }
+  if(overlay) overlay.classList.add('open');
+  syncSettingsUI();
 }
 
 function closeSheet(){
-  const overlay = $('#settings-overlay');
   if(overlay) overlay.classList.remove('open');
 }
 
-listen('#open-settings', 'click', () => openSheet());
-listen('#close-settings', 'click', () => closeSheet());
+on('#open-settings', 'click', () => openSheet());
+on('#close-settings', 'click', () => closeSheet());
 
-const settingsOverlay = $('#settings-overlay');
-if(settingsOverlay){
-  settingsOverlay.addEventListener('click', (e) => {
-    if(e.target === settingsOverlay) closeSheet();
+if(overlay){
+  overlay.addEventListener('click', (e) => {
+    if(e.target === overlay) closeSheet();
   });
 }
 
@@ -540,8 +612,8 @@ function syncSettingsUI(){
   $$('.seg-inputmode button').forEach(b => b.classList.toggle('active', b.dataset.v === settings.inputMode));
   $$('.seg-format button').forEach(b => b.classList.toggle('active', b.dataset.v === settings.hourFormat));
 
-  const goal = $('#weekly-goal');
-  if(goal) goal.value = settings.weeklyGoal != null ? settings.weeklyGoal : '';
+  const wg = $('#weekly-goal');
+  if(wg) wg.value = settings.weeklyGoal != null ? settings.weeklyGoal : '';
 }
 
 $$('.theme-option').forEach(b => b.addEventListener('click', () => {
@@ -565,41 +637,45 @@ $$('.seg-format button').forEach(b => b.addEventListener('click', () => {
   render();
 }));
 
-listen('#weekly-goal', 'input', (e) => {
-  const v = parseFloat(String(e.target.value).replace(',', '.'));
-  settings.weeklyGoal = isNaN(v) || v <= 0 ? null : v;
+on('#weekly-goal', 'input', (e) => {
+  const raw = String(e.target.value).replace(',', '.').trim();
+  const v   = parseFloat(raw);
+
+  settings.weeklyGoal = (raw === '' || isNaN(v) || v <= 0) ? null : Math.min(168, v);
   saveSettings();
 
   const key = monthKey(state.year, state.month);
   updateGoalLine(computeMonthTotal(key), daysInMonth(state.year, state.month));
 });
 
+/* ------------------------------ export CSV ------------------------------ */
+
 function csvEscape(v){
   v = String(v ?? '');
-  if(/[;"\n]/.test(v)) return '"' + v.replace(/"/g,'""') + '"';
+  if(/[;"\n\r]/.test(v)) return '"' + v.replace(/"/g,'""') + '"';
   return v;
 }
 
 function buildCsv(monthsKeys){
   const rows = [['Date','Heures','Début','Fin','Pause (min)','Commentaire']];
 
-  monthsKeys.sort().forEach(key => {
+  monthsKeys.slice().sort().forEach(key => {
     const [y,m] = key.split('-').map(Number);
-    const md = data[key];
+    const md = data[key] || {};
 
     Object.keys(md).map(Number).sort((a,b)=>a-b).forEach(day => {
-      const entry = md[day];
+      const entry   = md[day];
       const dateStr = `${y}-${String(m).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-      const hStr = entry.h != null ? (Math.round(entry.h * 100)/100).toString().replace('.', ',') : '';
-      const pause = entryPause(entry);
+      const hStr    = entry.h != null ? (Math.round(entry.h * 100)/100).toString().replace('.', ',') : '';
+      const pause   = entryPause(entry);
 
       rows.push([
         dateStr,
         hStr,
         entry.start || '',
-        entry.end || '',
+        entry.end   || '',
         pause ? String(pause) : '',
-        entry.c || ''
+        entry.c     || ''
       ]);
     });
   });
@@ -614,13 +690,13 @@ function downloadCsv(filename, content){
 
 function downloadBlob(filename, blob){
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
+  const a   = document.createElement('a');
   a.href = url;
   a.download = filename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function shareOrDownload(filename, blob, mime, shareText){
@@ -640,54 +716,44 @@ async function shareOrDownload(filename, blob, mime, shareText){
   showToast('Partage non disponible ici — fichier téléchargé à la place.');
 }
 
-listen('#export-month', 'click', () => {
+on('#export-month', 'click', () => {
   const key = monthKey(state.year, state.month);
-  if(!data[key]){
-    showToast('Aucune donnée à exporter pour ce mois.');
-    return;
-  }
+  if(!data[key]){ showToast('Aucune donnée à exporter pour ce mois.'); return; }
   downloadCsv(`compt-heures_${key}.csv`, buildCsv([key]));
   showToast('Export du mois effectué.');
 });
 
-listen('#share-month-csv', 'click', () => {
+on('#share-month-csv', 'click', () => {
   const key = monthKey(state.year, state.month);
-  if(!data[key]){
-    showToast('Aucune donnée à exporter pour ce mois.');
-    return;
-  }
+  if(!data[key]){ showToast('Aucune donnée à exporter pour ce mois.'); return; }
 
   const content = buildCsv([key]);
   const blob = new Blob(['\ufeff' + content], {type:'text/csv;charset=utf-8;'});
   shareOrDownload(`compt-heures_${key}.csv`, blob, 'text/csv', `Mes heures — ${MOIS[state.month]} ${state.year}`);
 });
 
-listen('#export-all', 'click', () => {
+on('#export-all', 'click', () => {
   const keys = Object.keys(data);
-  if(keys.length === 0){
-    showToast('Aucune donnée enregistrée.');
-    return;
-  }
+  if(keys.length === 0){ showToast('Aucune donnée enregistrée.'); return; }
   downloadCsv('compt-heures_complet.csv', buildCsv(keys));
   showToast('Export complet effectué.');
 });
 
-listen('#share-all-csv', 'click', () => {
+on('#share-all-csv', 'click', () => {
   const keys = Object.keys(data);
-  if(keys.length === 0){
-    showToast('Aucune donnée enregistrée.');
-    return;
-  }
+  if(keys.length === 0){ showToast('Aucune donnée enregistrée.'); return; }
 
   const content = buildCsv(keys);
   const blob = new Blob(['\ufeff' + content], {type:'text/csv;charset=utf-8;'});
   shareOrDownload('compt-heures_complet.csv', blob, 'text/csv', "Mon compt'heures — export complet");
 });
 
+/* ------------------------------ export PDF ------------------------------ */
+
 function buildMonthPdfDoc(){
-  const key = monthKey(state.year, state.month);
+  const key       = monthKey(state.year, state.month);
   const monthData = data[key] || {};
-  const nbJours = daysInMonth(state.year, state.month);
+  const nbJours   = daysInMonth(state.year, state.month);
 
   if(Object.keys(monthData).length === 0) return { error: 'empty' };
   if(!window.jspdf || !window.jspdf.jsPDF) return { error: 'no-lib' };
@@ -697,10 +763,8 @@ function buildMonthPdfDoc(){
 
   if(!doc.autoTable) return { error: 'no-lib' };
 
-  const title = `Mon compt'heures — ${MOIS[state.month]} ${state.year}`;
-
   doc.setFontSize(16);
-  doc.text(title, 14, 18);
+  doc.text(`Mon compt'heures — ${MOIS[state.month]} ${state.year}`, 14, 18);
 
   doc.setFontSize(10);
   doc.setTextColor(110);
@@ -712,7 +776,7 @@ function buildMonthPdfDoc(){
 
   for(let d=1; d<=nbJours; d++){
     const entry = monthData[d];
-    const dow = new Date(state.year, state.month, d).getDay();
+    const dow   = new Date(state.year, state.month, d).getDay();
 
     if(entry && (entry.h != null || entry.c)){
       if(typeof entry.h === 'number') total += entry.h;
@@ -723,7 +787,7 @@ function buildMonthPdfDoc(){
         JOURS[dow],
         String(d),
         entry.start || '',
-        entry.end || '',
+        entry.end   || '',
         pause ? `${pause} min` : '',
         entry.h != null ? formatHoursForInput(entry.h) : '',
         entry.c || ''
@@ -753,6 +817,21 @@ function buildMonthPdfDoc(){
   doc.setFontSize(12);
   doc.setFont(undefined, 'bold');
   doc.text(`Total du mois : ${formatTotal(total)}`, 14, finalY + 10);
+
+  if(settings.weeklyGoal && settings.weeklyGoal > 0){
+    const monthlyGoal = settings.weeklyGoal / 7 * nbJours;
+    const diff = total - monthlyGoal;
+    const suite = Math.abs(diff) < 0.005
+      ? 'objectif atteint'
+      : (diff < 0 ? `reste ${formatTotal(Math.abs(diff))}` : `dépassé de ${formatTotal(diff)}`);
+
+    doc.setFontSize(10);
+    doc.setFont(undefined, 'normal');
+    doc.setTextColor(110);
+    doc.text(`Objectif ≈ ${formatTotal(monthlyGoal)} (${formatTotal(settings.weeklyGoal)}/sem.) · ${suite}`, 14, finalY + 16);
+    doc.setTextColor(0);
+  }
+
   doc.setFont(undefined, 'normal');
 
   return { doc, filename: `compt-heures_${key}.pdf` };
@@ -763,33 +842,29 @@ function pdfErrorToast(errCode){
   else showToast("L'export PDF nécessite une connexion internet (chargement du module la première fois).");
 }
 
-listen('#export-pdf', 'click', () => {
+on('#export-pdf', 'click', () => {
   const result = buildMonthPdfDoc();
-  if(result.error){
-    pdfErrorToast(result.error);
-    return;
-  }
+  if(result.error){ pdfErrorToast(result.error); return; }
   result.doc.save(result.filename);
   showToast('PDF généré.');
 });
 
-listen('#share-pdf', 'click', () => {
+on('#share-pdf', 'click', () => {
   const result = buildMonthPdfDoc();
-  if(result.error){
-    pdfErrorToast(result.error);
-    return;
-  }
+  if(result.error){ pdfErrorToast(result.error); return; }
 
   const blob = result.doc.output('blob');
   shareOrDownload(result.filename, blob, 'application/pdf', `Mes heures — ${MOIS[state.month]} ${state.year}`);
 });
 
-listen('#import-btn', 'click', () => {
-  const input = $('#import-file');
-  if(input) input.click();
+/* ------------------------------ import CSV ------------------------------ */
+
+on('#import-btn', 'click', () => {
+  const f = $('#import-file');
+  if(f) f.click();
 });
 
-listen('#import-file', 'change', (e) => {
+on('#import-file', 'change', (e) => {
   const file = e.target.files[0];
   if(!file) return;
 
@@ -802,6 +877,7 @@ listen('#import-file', 'change', (e) => {
       render();
       showToast(`${n} jour(s) importé(s).`);
     }catch(err){
+      console.error(err);
       showToast("Le fichier n'a pas pu être lu. Vérifiez le format CSV.");
     }
   };
@@ -812,31 +888,21 @@ listen('#import-file', 'change', (e) => {
 
 function parseCsvLine(line){
   const out = [];
-  let cur = '';
-  let inQ = false;
+  let cur  = '';
+  let inQ  = false;
 
   for(let i=0; i<line.length; i++){
     const c = line[i];
 
     if(inQ){
       if(c === '"'){
-        if(line[i+1] === '"'){
-          cur += '"';
-          i++;
-        } else {
-          inQ = false;
-        }
-      } else {
-        cur += c;
-      }
+        if(line[i+1] === '"'){ cur += '"'; i++; }
+        else inQ = false;
+      } else cur += c;
     } else {
       if(c === '"') inQ = true;
-      else if(c === ';'){
-        out.push(cur);
-        cur = '';
-      } else {
-        cur += c;
-      }
+      else if(c === ';'){ out.push(cur); cur = ''; }
+      else cur += c;
     }
   }
 
@@ -845,21 +911,21 @@ function parseCsvLine(line){
 }
 
 function importCsv(text){
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim() !== '');
+  const lines = String(text).replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim() !== '');
   if(lines.length === 0) return 0;
 
-  const header = parseCsvLine(lines[0]).map(h => h.trim().toLowerCase());
-  const findCol = (...starts) => header.findIndex(h => starts.some(s => h.startsWith(s)));
+  const header    = parseCsvLine(lines[0]).map(h => h.trim().toLowerCase());
+  const findCol   = (...starts) => header.findIndex(h => starts.some(s => h.startsWith(s)));
   const hasHeader = findCol('date') !== -1;
 
   const idx = hasHeader
     ? {
-        date: findCol('date'),
-        h: findCol('heure'),
+        date:  findCol('date'),
+        h:     findCol('heure'),
         start: findCol('déb','deb'),
-        end: findCol('fin'),
+        end:   findCol('fin'),
         pause: findCol('pause'),
-        c: findCol('comment')
+        c:     findCol('comment')
       }
     : { date: 0, h: 1, start: -1, end: -1, pause: -1, c: 2 };
 
@@ -873,20 +939,21 @@ function importCsv(text){
     if(!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) continue;
 
     const [y, m, d] = dateStr.split('-').map(Number);
-    const key = monthKey(y, m - 1);
+    if(m < 1 || m > 12 || d < 1 || d > 31) continue;
 
+    const key = monthKey(y, m - 1);
     if(!data[key]) data[key] = {};
 
     const entry = {};
 
     const startRaw = idx.start >= 0 ? (cols[idx.start] || '').trim() : '';
-    const endRaw = idx.end >= 0 ? (cols[idx.end] || '').trim() : '';
+    const endRaw   = idx.end   >= 0 ? (cols[idx.end]   || '').trim() : '';
     const pauseRaw = idx.pause >= 0 ? (cols[idx.pause] || '').trim() : '';
-    const hRaw = idx.h >= 0 ? (cols[idx.h] || '').trim() : '';
-    const c = idx.c >= 0 ? (cols[idx.c] || '').trim() : '';
+    const hRaw     = idx.h     >= 0 ? (cols[idx.h]     || '').trim() : '';
+    const c        = idx.c     >= 0 ? (cols[idx.c]     || '').trim() : '';
 
     if(/^\d{1,2}:\d{2}$/.test(startRaw)) entry.start = startRaw;
-    if(/^\d{1,2}:\d{2}$/.test(endRaw)) entry.end = endRaw;
+    if(/^\d{1,2}:\d{2}$/.test(endRaw))   entry.end   = endRaw;
 
     if(pauseRaw !== ''){
       const p = parseInt(pauseRaw, 10);
@@ -898,7 +965,7 @@ function importCsv(text){
       if(h != null) entry.h = h;
     } else if(hRaw !== ''){
       const h = parseHoursInput(hRaw);
-      if(h != null) entry.h = h;
+      if(h != null) entry.h = clampHours(h);
     }
 
     if(c) entry.c = c;
@@ -911,6 +978,8 @@ function importCsv(text){
 
   return count;
 }
+
+/* ========================= IMPORT EXCEL ========================= */
 
 function stripAccents(s){
   return String(s || '')
@@ -1006,29 +1075,24 @@ function mergeAnnotationRow(row, current, dayColumns){
 
     if(!current.days[dc.day]){
       current.days[dc.day] = { code:'', annotation };
+    } else if(current.days[dc.day].annotation){
+      current.days[dc.day].annotation += ' ' + annotation;
     } else {
-      if(current.days[dc.day].annotation){
-        current.days[dc.day].annotation += ' ' + annotation;
-      } else {
-        current.days[dc.day].annotation = annotation;
-      }
+      current.days[dc.day].annotation = annotation;
     }
   }
 }
 
 function parseExcelPlanning(wb){
   const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json(sheet, { header:1, defval:'' });
+  const rows  = XLSX.utils.sheet_to_json(sheet, { header:1, defval:'' });
 
   let detected = null;
 
   for(let i=0; i<Math.min(20, rows.length); i++){
     for(const cell of rows[i]){
       const d = detectMonthFromHeader(cell);
-      if(d){
-        detected = d;
-        break;
-      }
+      if(d){ detected = d; break; }
     }
     if(detected) break;
   }
@@ -1037,7 +1101,7 @@ function parseExcelPlanning(wb){
   let dayColumns = [];
 
   for(let i=0; i<rows.length; i++){
-    const row = rows[i];
+    const row = rows[i] || [];
     const idx = row.findIndex(c => String(c).trim() === 'D.1');
 
     if(idx >= 0){
@@ -1092,10 +1156,7 @@ function parseExcelPlanning(wb){
       for(const dc of dayColumns){
         const a = String(row[dc.colA] || '').trim();
         const b = String(row[dc.colB] || '').trim();
-        if(a || b){
-          hasDayValue = true;
-          break;
-        }
+        if(a || b){ hasDayValue = true; break; }
       }
 
       if(hasDayValue){
@@ -1116,23 +1177,24 @@ function updateEmployeeHint(){
     : `Aucun salarié mémorisé. Il sera demandé lors du premier import.`;
 }
 
-listen('#import-excel-btn', 'click', () => {
-  const input = $('#import-excel-file');
-  if(input) input.click();
+on('#import-excel-btn', 'click', () => {
+  const f = $('#import-excel-file');
+  if(f) f.click();
 });
 
-listen('#import-excel-file', 'change', async (e) => {
+on('#import-excel-file', 'change', async (e) => {
   const file = e.target.files[0];
   if(!file) return;
 
   if(!window.XLSX){
     showToast('Bibliothèque Excel non chargée.');
+    e.target.value = '';
     return;
   }
 
   try{
     const buf = await file.arrayBuffer();
-    const wb = XLSX.read(buf, { type:'array' });
+    const wb  = XLSX.read(buf, { type:'array' });
     processExcelWorkbook(wb);
   }catch(err){
     console.error(err);
@@ -1153,111 +1215,86 @@ function processExcelWorkbook(wb){
   excelCandidate = parsed;
 
   const select = $('#employee-modal-select');
-  if(!select) return;
+  if(select){
+    select.innerHTML = '';
 
-  select.innerHTML = '';
+    parsed.employees.forEach(emp => {
+      const opt = document.createElement('option');
+      opt.value = emp.name;
+      opt.textContent = emp.name;
+      select.appendChild(opt);
+    });
 
-  parsed.employees.forEach(emp => {
-    const opt = document.createElement('option');
-    opt.value = emp.name;
-    opt.textContent = emp.name;
-    select.appendChild(opt);
-  });
+    let selected = null;
+    if(preferredEmployee){
+      selected = parsed.employees.find(e => normalizePerson(e.name) === normalizePerson(preferredEmployee));
+    }
 
-  let selected = null;
-
-  if(preferredEmployee){
-    selected = parsed.employees.find(e => normalizePerson(e.name) === normalizePerson(preferredEmployee));
-  }
-
-  if(selected){
-    select.value = selected.name;
-  } else {
-    select.selectedIndex = 0;
+    if(selected) select.value = selected.name;
+    else         select.selectedIndex = 0;
   }
 
   const hint = $('#employee-modal-hint');
-  const monthSelect = $('#employee-modal-month');
-  const yearInput = $('#employee-modal-year');
-
-  if(monthSelect && monthSelect.options.length === 0){
-    MOIS.forEach((m,i) => {
-      const opt = document.createElement('option');
-      opt.value = i;
-      opt.textContent = m;
-      monthSelect.appendChild(opt);
-    });
-  }
+  const mSel = $('#employee-modal-month');
+  const yInp = $('#employee-modal-year');
 
   if(parsed.detected){
     if(hint) hint.textContent = `Mois détecté dans le fichier : ${MOIS[parsed.detected.month]} ${parsed.detected.year}.`;
-    if(monthSelect) monthSelect.value = parsed.detected.month;
-    if(yearInput) yearInput.value = parsed.detected.year;
+    if(mSel) mSel.value = parsed.detected.month;
+    if(yInp) yInp.value = parsed.detected.year;
   } else {
     if(hint) hint.textContent = `Mois non détecté automatiquement. Merci de choisir le mois d'import.`;
-    if(monthSelect) monthSelect.value = state.month;
-    if(yearInput) yearInput.value = state.year;
+    if(mSel) mSel.value = state.month;
+    if(yInp) yInp.value = state.year;
   }
 
   const remember = $('#employee-modal-remember');
   if(remember) remember.checked = !!preferredEmployee;
 
-  const overlay = $('#employee-modal-overlay');
-  if(overlay) overlay.classList.add('open');
+  const ov = $('#employee-modal-overlay');
+  if(ov) ov.classList.add('open');
 }
 
-listen('#employee-modal-confirm', 'click', () => {
+on('#employee-modal-confirm', 'click', () => {
   if(!excelCandidate) return;
 
-  const select = $('#employee-modal-select');
-  const monthSelect = $('#employee-modal-month');
-  const yearInput = $('#employee-modal-year');
-  const remember = $('#employee-modal-remember');
-
-  if(!select || !monthSelect || !yearInput) return;
-
-  const name = select.value;
-  const emp = excelCandidate.employees.find(e => e.name === name);
+  const sel  = $('#employee-modal-select');
+  const name = sel ? sel.value : excelCandidate.employees[0].name;
+  const emp  = excelCandidate.employees.find(e => e.name === name);
 
   if(!emp){
     showToast('Salarié introuvable.');
     return;
   }
 
-  const month = parseInt(monthSelect.value, 10);
-  const year = parseInt(yearInput.value, 10);
+  const month = parseInt($('#employee-modal-month')?.value, 10);
+  const year  = parseInt($('#employee-modal-year')?.value, 10);
 
   if(isNaN(month) || month < 0 || month > 11 || isNaN(year) || year < 1970 || year > 2200){
     showToast('Mois ou année invalide.');
     return;
   }
 
-  if(remember && remember.checked){
+  if($('#employee-modal-remember')?.checked){
     savePreferredEmployee(name);
     updateEmployeeHint();
   }
 
-  const overlay = $('#employee-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
-
+  $('#employee-modal-overlay')?.classList.remove('open');
   continueExcelImport(emp, year, month);
 });
 
-listen('#employee-modal-cancel', 'click', () => {
+on('#employee-modal-cancel', 'click', () => {
   excelCandidate = null;
-  const overlay = $('#employee-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
+  $('#employee-modal-overlay')?.classList.remove('open');
 });
 
-const employeeOverlay = $('#employee-modal-overlay');
-if(employeeOverlay){
-  employeeOverlay.addEventListener('click', (e) => {
-    if(e.target === employeeOverlay){
-      excelCandidate = null;
-      employeeOverlay.classList.remove('open');
-    }
-  });
-}
+on('#employee-modal-overlay', 'click', (e) => {
+  if(e.target === e.currentTarget){
+    excelCandidate = null;
+    e.currentTarget.classList.remove('open');
+  }
+});
 
 function continueExcelImport(emp, year, month){
   const nbDays = daysInMonth(year, month);
@@ -1268,8 +1305,8 @@ function continueExcelImport(emp, year, month){
   for(const day of Object.keys(emp.days).map(Number).sort((a,b)=>a-b)){
     if(day < 1 || day > nbDays) continue;
 
-    const item = emp.days[day];
-    const code = normalizeCode(item.code);
+    const item       = emp.days[day];
+    const code       = normalizeCode(item.code);
     const annotation = String(item.annotation || '').trim();
 
     if(!code && !annotation) continue;
@@ -1287,20 +1324,20 @@ function continueExcelImport(emp, year, month){
     if(code){
       if(shiftHasHours(code)){
         const s = shifts[code];
-        dayResolved.start = s.start;
-        dayResolved.end = s.end;
-        dayResolved.pause = autoPauseMinutes(s.start, s.end);
+        dayResolved.start   = s.start;
+        dayResolved.end     = s.end;
+        dayResolved.pause   = autoPauseMinutes(s.start, s.end);
         dayResolved.comment = annotation ? `${code} (${annotation})` : code;
-        dayResolved.status = 'hours';
+        dayResolved.status  = 'hours';
       } else if(isRestCode(code)){
         dayResolved.comment = annotation || '';
-        dayResolved.status = annotation ? 'comment' : 'clear';
+        dayResolved.status  = annotation ? 'comment' : 'clear';
       } else if(ignoredCodes.has(code)){
         dayResolved.comment = annotation || '';
-        dayResolved.status = annotation ? 'comment' : 'clear';
+        dayResolved.status  = annotation ? 'comment' : 'clear';
       } else {
         dayResolved.comment = annotation ? `${code} (${annotation})` : code;
-        dayResolved.status = 'unknown';
+        dayResolved.status  = 'unknown';
 
         if(!seenUnknown.has(code)){
           seenUnknown.add(code);
@@ -1309,7 +1346,7 @@ function continueExcelImport(emp, year, month){
       }
     } else {
       dayResolved.comment = annotation;
-      dayResolved.status = annotation ? 'comment' : 'clear';
+      dayResolved.status  = annotation ? 'comment' : 'clear';
     }
 
     resolved[day] = dayResolved;
@@ -1324,11 +1361,8 @@ function continueExcelImport(emp, year, month){
     unknownIdx: 0
   };
 
-  if(unknownQueue.length > 0){
-    askNextUnknown();
-  } else {
-    showImportPreview();
-  }
+  if(unknownQueue.length > 0) askNextUnknown();
+  else                        showImportPreview();
 }
 
 function askNextUnknown(){
@@ -1342,18 +1376,18 @@ function askNextUnknown(){
   const code = pendingImport.unknownQueue[pendingImport.unknownIdx];
 
   const title = $('#shift-modal-title');
-  const hint = $('#shift-modal-hint');
-  const codeInput = $('#shift-modal-code');
-  const startInput = $('#shift-modal-start');
-  const endInput = $('#shift-modal-end');
-  const overlay = $('#shift-modal-overlay');
+  const hint  = $('#shift-modal-hint');
+  const cInp  = $('#shift-modal-code');
+  const sInp  = $('#shift-modal-start');
+  const eInp  = $('#shift-modal-end');
 
   if(title) title.textContent = `Poste à définir : ${code}`;
-  if(hint) hint.textContent = `Ce poste apparaît dans le planning mais n'a pas d'horaires enregistrées.`;
-  if(codeInput) codeInput.value = code;
-  if(startInput) startInput.value = '';
-  if(endInput) endInput.value = '';
-  if(overlay) overlay.classList.add('open');
+  if(hint)  hint.textContent  = `Ce poste apparaît dans le planning mais n'a pas d'horaires enregistrées.`;
+  if(cInp)  cInp.value  = code;
+  if(sInp)  sInp.value  = '';
+  if(eInp)  eInp.value  = '';
+
+  $('#shift-modal-overlay')?.classList.add('open');
 }
 
 function applyResolvedCode(code){
@@ -1368,11 +1402,11 @@ function applyResolvedCode(code){
     const r = pendingImport.resolved[day];
 
     if(r.status === 'unknown' && r.code === code){
-      r.start = s.start;
-      r.end = s.end;
-      r.pause = pause;
+      r.start   = s.start;
+      r.end     = s.end;
+      r.pause   = pause;
       r.comment = r.annotation ? `${code} (${r.annotation})` : code;
-      r.status = 'hours';
+      r.status  = 'hours';
     }
   }
 }
@@ -1384,27 +1418,23 @@ function markCodeIgnored(code){
     const r = pendingImport.resolved[day];
 
     if(r.status === 'unknown' && r.code === code){
-      r.start = null;
-      r.end = null;
-      r.pause = 0;
+      r.start   = null;
+      r.end     = null;
+      r.pause   = 0;
       r.comment = r.annotation || '';
-      r.status = r.annotation ? 'comment' : 'clear';
+      r.status  = r.annotation ? 'comment' : 'clear';
     }
   }
 }
 
-listen('#shift-modal-save', 'click', () => {
+on('#shift-modal-save', 'click', () => {
   if(!pendingImport) return;
 
-  const codeInput = $('#shift-modal-code');
-  const startInput = $('#shift-modal-start');
-  const endInput = $('#shift-modal-end');
+  const code  = $('#shift-modal-code')?.value;
+  const start = $('#shift-modal-start')?.value;
+  const end   = $('#shift-modal-end')?.value;
 
-  if(!codeInput || !startInput || !endInput) return;
-
-  const code = codeInput.value;
-  const start = startInput.value;
-  const end = endInput.value;
+  if(!code) return;
 
   if(!start || !end){
     showToast('Merci de saisir les deux horaires.');
@@ -1417,20 +1447,16 @@ listen('#shift-modal-save', 'click', () => {
 
   applyResolvedCode(code);
 
-  const overlay = $('#shift-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
-
+  $('#shift-modal-overlay')?.classList.remove('open');
   pendingImport.unknownIdx++;
   askNextUnknown();
 });
 
-listen('#shift-modal-ignore', 'click', () => {
+on('#shift-modal-ignore', 'click', () => {
   if(!pendingImport) return;
 
-  const codeInput = $('#shift-modal-code');
-  if(!codeInput) return;
-
-  const code = codeInput.value;
+  const code = $('#shift-modal-code')?.value;
+  if(!code) return;
 
   ignoredCodes.add(code);
   saveIgnoredCodes();
@@ -1438,25 +1464,18 @@ listen('#shift-modal-ignore', 'click', () => {
 
   markCodeIgnored(code);
 
-  const overlay = $('#shift-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
-
+  $('#shift-modal-overlay')?.classList.remove('open');
   pendingImport.unknownIdx++;
   askNextUnknown();
 });
 
-listen('#shift-modal-skip', 'click', () => {
+on('#shift-modal-skip', 'click', () => {
   if(!pendingImport) return;
 
-  const codeInput = $('#shift-modal-code');
-  if(!codeInput) return;
+  const code = $('#shift-modal-code')?.value;
+  if(code) markCodeIgnored(code);
 
-  const code = codeInput.value;
-  markCodeIgnored(code);
-
-  const overlay = $('#shift-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
-
+  $('#shift-modal-overlay')?.classList.remove('open');
   pendingImport.unknownIdx++;
   askNextUnknown();
 });
@@ -1466,22 +1485,28 @@ function showImportPreview(){
 
   const { year, month, resolved, employee } = pendingImport;
 
-  let html = `<p class="hint"><strong>${escapeHtml(employee)}</strong> — ${MOIS[month]} ${year}</p>`;
+  let html = `<p class="hint">
+      <strong>${escapeHtml(employee)}</strong> — ${MOIS[month]} ${year}<br>
+      Le mois sera <strong>entièrement remplacé</strong> par ce planning.
+    </p>`;
 
   const days = Object.keys(resolved).map(Number).sort((a,b)=>a-b);
-  let total = 0;
+  let total     = 0;
+  let workCount = 0;
+  let restCount = 0;
 
   for(const day of days){
     const r = resolved[day];
 
     let hoursStr = '—';
     let info = '';
-    let cls = '';
+    let cls  = '';
 
     if(r.status === 'hours' && r.start && r.end){
       const h = computeShiftHours(r.start, r.end, r.pause);
       if(h != null){
         total += h;
+        workCount++;
         hoursStr = formatHoursForInput(h);
       }
 
@@ -1492,9 +1517,12 @@ function showImportPreview(){
       info = escapeHtml(r.comment || '');
       hoursStr = '(sans heures)';
       cls = 'pd-rest';
+      restCount++;
     } else {
-      info = 'Jour effacé / repos';
+      info = 'Repos — aucune heure';
+      hoursStr = '';
       cls = 'pd-rest';
+      restCount++;
     }
 
     html += `
@@ -1506,44 +1534,53 @@ function showImportPreview(){
     `;
   }
 
+  let goalHtml = '';
+  if(settings.weeklyGoal && settings.weeklyGoal > 0){
+    const monthlyGoal = settings.weeklyGoal / 7 * daysInMonth(year, month);
+    const diff = total - monthlyGoal;
+    const suite = Math.abs(diff) < 0.005
+      ? 'objectif atteint'
+      : (diff < 0 ? `reste ${formatTotal(Math.abs(diff))}` : `dépassé de ${formatTotal(diff)}`);
+    goalHtml = `<p class="hint" style="margin-top:6px;">Objectif ≈ ${formatTotal(monthlyGoal)} · ${suite}</p>`;
+  }
+
   html += `
     <p style="margin-top:12px; font-weight:700; font-size:15px;">
       Total importé :
       <span style="color:var(--accent-2); font-family:var(--font-mono);">${formatTotal(total)}</span>
+      <span style="font-weight:600; font-size:12.5px; color:var(--ink-soft);">
+        · ${workCount} jour(s) travaillé(s) · ${restCount} jour(s) sans heure
+      </span>
     </p>
-    <p class="hint" style="margin-top:8px; color:var(--sunday); font-weight:600;">
-      Attention : l’import remplacera toutes les données du mois ${MOIS[month]} ${year}.
-    </p>
+    ${goalHtml}
   `;
 
-  const title = $('#preview-modal-title');
+  const title   = $('#preview-modal-title');
   const content = $('#preview-modal-content');
-  const overlay = $('#preview-modal-overlay');
-
-  if(title) title.textContent = `Aperçu — ${MOIS[month]} ${year}`;
+  if(title)   title.textContent = `Aperçu — ${MOIS[month]} ${year}`;
   if(content) content.innerHTML = html;
-  if(overlay) overlay.classList.add('open');
+
+  $('#preview-modal-overlay')?.classList.add('open');
 }
 
-listen('#preview-modal-confirm', 'click', () => {
+on('#preview-modal-confirm', 'click', () => {
   if(!pendingImport) return;
 
   const { year, month, resolved } = pendingImport;
   const key = monthKey(year, month);
 
-  // Le mois importé est entièrement remplacé.
+  /* Le planning Excel étant complet pour le mois,
+     tout le contenu du mois est effacé puis reconstruit. */
   data[key] = {};
 
-  let count = 0;
+  let count     = 0;
+  let restCount = 0;
 
   for(const day of Object.keys(resolved)){
     const r = resolved[day];
 
     if(r.status === 'hours'){
-      const entry = {
-        start: r.start,
-        end: r.end
-      };
+      const entry = { start: r.start, end: r.end };
 
       if(r.pause > 0) entry.pause = r.pause;
 
@@ -1558,49 +1595,45 @@ listen('#preview-modal-confirm', 'click', () => {
     } else if(r.status === 'comment' && r.comment){
       data[key][day] = { c: r.comment };
       count++;
+    } else {
+      restCount++;
     }
   }
 
-  if(Object.keys(data[key]).length === 0){
-    delete data[key];
-  }
+  if(Object.keys(data[key]).length === 0) delete data[key];
 
   saveData();
 
   settings.inputMode = 'shift';
   saveSettings();
 
-  state.year = year;
+  state.year  = year;
   state.month = month;
 
   render();
   applyTheme();
   syncSettingsUI();
 
-  const overlay = $('#preview-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
-
+  $('#preview-modal-overlay')?.classList.remove('open');
   pendingImport = null;
 
-  showToast(`${count} jour(s) importé(s). Le mois a été remplacé.`);
+  showToast(`${count} jour(s) importé(s) · ${restCount} jour(s) de repos. Le mois a été remplacé.`);
   closeSheet();
 });
 
-listen('#preview-modal-cancel', 'click', () => {
-  const overlay = $('#preview-modal-overlay');
-  if(overlay) overlay.classList.remove('open');
+on('#preview-modal-cancel', 'click', () => {
+  $('#preview-modal-overlay')?.classList.remove('open');
   pendingImport = null;
 });
 
-const previewOverlay = $('#preview-modal-overlay');
-if(previewOverlay){
-  previewOverlay.addEventListener('click', (e) => {
-    if(e.target === previewOverlay){
-      previewOverlay.classList.remove('open');
-      pendingImport = null;
-    }
-  });
-}
+on('#preview-modal-overlay', 'click', (e) => {
+  if(e.target === e.currentTarget){
+    e.currentTarget.classList.remove('open');
+    pendingImport = null;
+  }
+});
+
+/* ================ TABLE DE CORRESPONDANCE (UI) ================ */
 
 function renderShiftsTable(){
   const container = $('#shifts-table');
@@ -1615,7 +1648,7 @@ function renderShiftsTable(){
   }
 
   for(const code of codes){
-    const s = shifts[code] || {};
+    const s    = shifts[code] || {};
     const rest = isRestCode(code);
 
     html += `
@@ -1644,6 +1677,7 @@ function renderShiftsTable(){
 
 document.addEventListener('change', (e) => {
   const t = e.target;
+  if(!t || !t.matches) return;
 
   if(t.matches('#shifts-table input[data-shift-field="code"]')){
     const oldCode = t.dataset.shiftCode;
@@ -1663,6 +1697,12 @@ document.addEventListener('change', (e) => {
 
       shifts[newCode] = shifts[oldCode];
       delete shifts[oldCode];
+
+      if(ignoredCodes.has(oldCode)){
+        ignoredCodes.delete(oldCode);
+        saveIgnoredCodes();
+      }
+
       saveShifts();
       renderShiftsTable();
     } else {
@@ -1673,9 +1713,10 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('input', (e) => {
   const t = e.target;
+  if(!t || !t.matches) return;
 
   if(t.matches('#shifts-table input[data-shift-field="start"], #shifts-table input[data-shift-field="end"]')){
-    const code = t.dataset.shiftCode;
+    const code  = t.dataset.shiftCode;
     const field = t.dataset.shiftField;
 
     if(shifts[code]){
@@ -1686,8 +1727,11 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-  if(e.target.matches('.shift-delete-btn[data-delete-shift]')){
-    const code = e.target.dataset.deleteShift;
+  const t = e.target;
+  if(!t || !t.matches) return;
+
+  if(t.matches('.shift-delete-btn[data-delete-shift]')){
+    const code = t.dataset.deleteShift;
 
     if(confirm(`Supprimer le poste "${code}" de la table ?`)){
       delete shifts[code];
@@ -1696,20 +1740,19 @@ document.addEventListener('click', (e) => {
     }
   }
 
-  if(e.target.matches('.shift-delete-btn[data-restore-shift]')){
-    const code = e.target.dataset.restoreShift;
+  if(t.matches('.shift-delete-btn[data-restore-shift]')){
+    const code = t.dataset.restoreShift;
     ignoredCodes.delete(code);
     saveIgnoredCodes();
     renderShiftsTable();
   }
 });
 
-listen('#add-shift-btn', 'click', () => {
+on('#add-shift-btn', 'click', () => {
   const code = prompt('Code du nouveau poste :');
   if(!code) return;
 
   const c = normalizeCode(code);
-
   if(!c) return;
 
   if(shifts[c]){
@@ -1722,23 +1765,19 @@ listen('#add-shift-btn', 'click', () => {
   renderShiftsTable();
 });
 
-listen('#export-shifts-btn', 'click', () => {
-  const payload = {
-    shifts,
-    ignored: [...ignoredCodes]
-  };
-
+on('#export-shifts-btn', 'click', () => {
+  const payload = { shifts, ignored: [...ignoredCodes] };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type:'application/json' });
   downloadBlob('table-correspondance.json', blob);
   showToast('Table exportée.');
 });
 
-listen('#import-shifts-btn', 'click', () => {
-  const input = $('#import-shifts-file');
-  if(input) input.click();
+on('#import-shifts-btn', 'click', () => {
+  const f = $('#import-shifts-file');
+  if(f) f.click();
 });
 
-listen('#import-shifts-file', 'change', (e) => {
+on('#import-shifts-file', 'change', (e) => {
   const file = e.target.files[0];
   if(!file) return;
 
@@ -1748,17 +1787,15 @@ listen('#import-shifts-file', 'change', (e) => {
     try{
       const payload = JSON.parse(reader.result);
 
-      const incomingShifts = payload.shifts || payload;
+      const incomingShifts  = payload.shifts || payload;
       const incomingIgnored = payload.ignored || [];
 
       shifts = {};
 
       for(const [k,v] of Object.entries(incomingShifts)){
         const code = normalizeCode(k);
-        shifts[code] = {
-          start: v.start || '',
-          end: v.end || ''
-        };
+        if(!code) continue;
+        shifts[code] = { start: v?.start || '', end: v?.end || '' };
       }
 
       ignoredCodes = new Set(incomingIgnored.map(normalizeCode));
@@ -1769,6 +1806,7 @@ listen('#import-shifts-file', 'change', (e) => {
 
       showToast('Table importée.');
     }catch(err){
+      console.error(err);
       showToast('Fichier JSON invalide.');
     }
   };
@@ -1776,6 +1814,101 @@ listen('#import-shifts-file', 'change', (e) => {
   reader.readAsText(file);
   e.target.value = '';
 });
+
+/* ================ FICHIER PARTAGÉ : CSV OU EXCEL ================ */
+
+function detectSharedFileType(name, mime, buffer){
+  const lower = String(name || '').toLowerCase();
+  const type  = String(mime || '').toLowerCase();
+
+  if(lower.endsWith('.csv') || type.includes('csv')) return 'csv';
+
+  if(
+    lower.endsWith('.xls') ||
+    lower.endsWith('.xlsx') ||
+    type.includes('excel') ||
+    type.includes('spreadsheetml')
+  ){
+    return 'excel';
+  }
+
+  try{
+    const bytes = new Uint8Array(buffer.slice(0,8));
+    if(bytes.length >= 2){
+      if(bytes[0] === 0x50 && bytes[1] === 0x4B) return 'excel'; /* .xlsx = ZIP */
+      if(bytes[0] === 0xD0 && bytes[1] === 0xCF) return 'excel'; /* .xls = OLE */
+    }
+  }catch(e){}
+
+  return 'csv';
+}
+
+async function importSharedFile(){
+  const params = new URLSearchParams(location.search);
+  if(params.get('import') !== 'shared') return;
+  if(!('caches' in window)) return;
+
+  try{
+    const cache = await caches.open(SHARED_CACHE);
+    const res   = await cache.match('./shared/file');
+
+    if(!res){
+      history.replaceState(null, '', location.pathname);
+      return;
+    }
+
+    const blob   = await res.blob();
+    const buffer = await blob.arrayBuffer();
+
+    const mime = res.headers.get('Content-Type') || '';
+    let fileName = '';
+
+    try{
+      fileName = decodeURIComponent(res.headers.get('X-File-Name') || '');
+    }catch(e){
+      fileName = '';
+    }
+
+    const fileType = detectSharedFileType(fileName, mime, buffer);
+
+    await cache.delete('./shared/file');
+    history.replaceState(null, '', location.pathname);
+
+    if(fileType === 'csv'){
+      const text  = new TextDecoder('utf-8').decode(buffer);
+      const count = importCsv(text);
+
+      saveData();
+
+      const keys = Object.keys(data).sort();
+      if(keys.length){
+        const [y,m] = keys[keys.length-1].split('-').map(Number);
+        state.year  = y;
+        state.month = m-1;
+      }
+
+      render();
+      applyTheme();
+      syncSettingsUI();
+
+      showToast(`${count} jour(s) CSV importé(s).`);
+      return;
+    }
+
+    if(!window.XLSX){
+      showToast('Bibliothèque Excel non chargée.');
+      return;
+    }
+
+    const wb = XLSX.read(buffer, { type:'array' });
+    processExcelWorkbook(wb);
+  }catch(err){
+    console.error(err);
+    showToast('Impossible de lire le fichier partagé.');
+  }
+}
+
+/* ------------------------------ divers ------------------------------ */
 
 let toastTimer;
 
@@ -1790,7 +1923,7 @@ function showToast(msg){
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
-listen('#reset-data', 'click', () => {
+on('#reset-data', 'click', () => {
   if(confirm('Supprimer définitivement toutes les données enregistrées sur cet appareil ?')){
     data = {};
     saveData();
@@ -1800,10 +1933,11 @@ listen('#reset-data', 'click', () => {
   }
 });
 
+/* ------------------------------ init ------------------------------ */
+
 function init(){
   const sel = $('#month-select');
-
-  if(sel){
+  if(sel && sel.options.length === 0){
     MOIS.forEach((m,i) => {
       const opt = document.createElement('option');
       opt.value = i;
@@ -1826,12 +1960,15 @@ function init(){
   render();
   renderShiftsTable();
   updateEmployeeHint();
+  syncSettingsUI();
 
   if('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')){
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
       reg.update().catch(()=>{});
     }).catch(()=>{});
   }
+
+  importSharedFile();
 }
 
 init();
